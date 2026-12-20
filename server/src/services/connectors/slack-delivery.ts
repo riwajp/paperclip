@@ -3,6 +3,7 @@ import { and, eq, sql, inArray } from "drizzle-orm";
 import { chatActions, type Db } from "@paperclipai/db";
 import { forbidden } from "../../errors.js";
 import { authorizeSlackChannel } from "./slack-access.js";
+import { bindSlackTaskThread } from "./slack-thread-binding.js";
 import type {
   SlackTaskAuthority,
   SlackTaskBinding,
@@ -111,11 +112,27 @@ export async function slackDelivery(
         };
     }
     if (receipt) {
+      const proven = receipt;
       const [settled] = await db.transaction(async (tx) => {
         await notifyChatPublicationWork(tx);
+        const bound =
+          action.payload.name === "slack_post_message" &&
+          args.continue_task === true &&
+          typeof proven.ts === "string"
+            ? await bindSlackTaskThread(tx, {
+                endpoint: authority.endpoint,
+                issueId: binding.issueId,
+                channel: String(args.channel),
+                threadTs: String(args.thread_ts ?? proven.ts),
+              })
+            : null;
         return tx
           .update(chatActions)
-          .set({ status: "processed", result: receipt, updatedAt: new Date() })
+          .set({
+            status: "processed",
+            result: bound ? { ...proven, taskThread: bound.taskThread } : proven,
+            updatedAt: new Date(),
+          })
           .where(
             and(
               eq(chatActions.id, action.id),
