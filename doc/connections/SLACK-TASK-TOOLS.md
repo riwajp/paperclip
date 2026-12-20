@@ -112,6 +112,21 @@ It respects task pause holds, unresolved blockers, and closed isolated workspace
 Restore cancelled tasks or reopen closed workspaces in the ordinary Paperclip task
 flow first. The outbox checks these guards again before dispatching queued work.
 
+## Continuing a task from replies to an agent's post
+
+A task that did not start in Slack can still ask a question there and receive the
+answer. `slack_post_message` with `continue_task: true` binds the posted message's
+thread to the current task, the same way replies to a GitHub review finding
+continue the task that published it. Replies in that thread then follow the normal
+inbound path for that task: identity, channel and at-mention rules still apply,
+and a reply in a bound thread counts as a thread follow-up.
+
+The binding is written with the delivery receipt, or when `slack_delivery` later
+proves an uncertain post. It only applies in enabled channels; direct messages are
+not bound. A thread that already belongs to another task is never moved. The tool
+result reports `taskThread`: `bound`, `already_bound`, `bound_to_other_task` or
+`not_bound`. Without `continue_task`, posting behaves as before.
+
 ## Optional personal search authorization
 
 Connection managers may configure the Slack application's Client ID and Client

@@ -346,6 +346,57 @@ describeEmbeddedPostgres("chat channels: slack interactions and files", () => {
     await expect(executeConnectorTool(db, binding, "slack_post_message", { channel: "DROUTINE", text: "Revoked", idempotencyKey: randomUUID() })).rejects.toThrow();
   });
 
+  it("continues the posting task from replies to a continue_task Slack post", async () => {
+    const { executeConnectorTool } = await import("../../services/connector-runtime.js");
+    await instanceSettingsService(db).updateExperimental({ enableChatConnectors: true });
+    const fixture = await seedCompany();
+    const { callbacks, endpoint, wakeup } = await configuredSlackEndpoint(fixture, { allowUnlinkedPeople: false, requireAtMention: true });
+    await db.update(chatEndpoints).set({ status: "active" }).where(eq(chatEndpoints.id, endpoint.id));
+    const [principal] = await db.insert(chatExternalPrincipals).values({ companyId: fixture.companyId, provider: "slack", providerAccountId: "T-PAPERCLIP", externalId: "UASK" }).returning();
+    await db.insert(chatIdentityLinks).values({ companyId: fixture.companyId, endpointId: endpoint.id, principalId: principal.id, paperclipUserId: "owner-user", status: "linked", confirmedAt: new Date() });
+    await db.insert(chatEndpointResources).values({ companyId: fixture.companyId, endpointId: endpoint.id, type: "channel", providerResourceId: "CASK", label: "#ask", enabled: true, availability: "available" });
+    const [issue] = await db.insert(issues).values({ companyId: fixture.companyId, title: "Change the button color", status: "todo", assigneeAgentId: fixture.assignedAgentId, responsibleUserId: "owner-user" }).returning();
+    const runId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: runId, companyId: fixture.companyId, agentId: fixture.assignedAgentId, status: "running", responsibleUserId: "owner-user", contextSnapshot: { issueId: issue.id, source: "assignment" } });
+    await initializeRunIdentity(db, { companyId: fixture.companyId, runId, issueId: issue.id, responsibleUserId: "owner-user", cause: "assignment" });
+    const binding = { companyId: fixture.companyId, agentId: fixture.assignedAgentId, runId, issueId: issue.id, endpointId: endpoint.id };
+    let nextTs = 8200;
+    const upstream = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const method = String(input).split("/").at(-1);
+      const args = Object.fromEntries(new URLSearchParams(String(init?.body ?? "")));
+      if (method === "users.info") return Response.json({ ok: true, user: { id: "UASK", team_id: "T-PAPERCLIP" } });
+      if (method === "conversations.info") return Response.json({ ok: true, channel: { id: args.channel, is_member: true, is_private: false } });
+      if (method === "conversations.members") return Response.json({ ok: true, members: ["UASK"] });
+      if (method === "chat.postMessage") {
+        expect(args.continue_task).toBeUndefined();
+        return Response.json({ ok: true, channel: args.channel, ts: `${nextTs++}.1` });
+      }
+      throw new Error(`Unexpected Slack operation ${method}`);
+    });
+    vi.stubGlobal("fetch", upstream);
+    onTestFinished(() => { vi.unstubAllGlobals(); });
+    const post = (args: Record<string, unknown>) => executeConnectorTool(db, binding, "slack_post_message", { text: "Which blue should the button use?", idempotencyKey: randomUUID(), ...args });
+
+    await expect(post({ channel: "CASK", continue_task: true })).resolves.toMatchObject({ status: "completed", result: { data: { ts: "8200.1", taskThread: "bound" } } });
+    expect(await readChatConversationsByEndpointId(endpoint.id)).toEqual([
+      expect.objectContaining({ issueId: issue.id, externalConversationId: "slack:CASK", externalThreadId: "slack:CASK:8200.1", state: "active" }),
+    ]);
+    await expect(post({ channel: "CASK", thread_ts: "8200.1", continue_task: true })).resolves.toMatchObject({ result: { data: { taskThread: "already_bound" } } });
+    await expect(post({ channel: "CASK" })).resolves.not.toMatchObject({ result: { data: { taskThread: expect.anything() } } });
+    expect(await readChatConversationsByEndpointId(endpoint.id)).toHaveLength(1);
+
+    const tasksBefore = (await db.select().from(issues).where(eq(issues.companyId, fixture.companyId))).length;
+    const thread = makeThread({ channelId: "slack:CASK", id: "slack:CASK:8200.1" });
+    await deliverMessage({ callbacks, endpointId: endpoint.id, thread: thread.thread, message: makeMessage({ id: "8200.9", text: "Use the brand blue", mentioned: false, userId: "UASK" }), trigger: "unaddressed_message" });
+    expect(wakeup).toHaveBeenCalledTimes(1);
+    expect(await readIssueCommentsByIssueId(issue.id)).toEqual([expect.objectContaining({ body: expect.stringContaining("Use the brand blue") })]);
+    expect(await db.select().from(issues).where(eq(issues.companyId, fixture.companyId))).toHaveLength(tasksBefore);
+    const plain = makeThread({ channelId: "slack:CASK", id: "slack:CASK:8202.1" });
+    await deliverMessage({ callbacks, endpointId: endpoint.id, thread: plain.thread, message: makeMessage({ id: "8202.9", text: "Answer to the plain post", mentioned: false, userId: "UASK" }), trigger: "unaddressed_message" });
+    expect(wakeup).toHaveBeenCalledTimes(1);
+    expect(await readIssueCommentsByIssueId(issue.id)).toHaveLength(1);
+  });
+
   it("keeps Slack tools callable after a native task continuation without wake JSON", async () => {
     const { resolveConnectorAssignments } = await import("../../services/connector-runtime.js");
     const { executeSlackTool } = await import("../../services/connectors/slack.js");
